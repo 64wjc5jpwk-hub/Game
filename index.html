@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Three.js 手势交互粒子系统</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Helvetica Neue', Arial, sans-serif; }
+        canvas { display: block; }
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: white; font-size: 24px; pointer-events: none; transition: opacity 0.5s;
+        }
+        #video-container {
+            position: absolute; bottom: 20px; left: 20px;
+            width: 160px; height: 120px;
+            border-radius: 12px; overflow: hidden;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.5);
+            opacity: 0.8; z-index: 10;
+            transform: scaleX(-1); /* 镜像翻转 */
+        }
+        video { width: 100%; height: 100%; object-fit: cover; }
+        /* UI 自定义 */
+        .lil-gui { --background-color: rgba(20, 20, 20, 0.8); --text-color: #eee; }
+    </style>
+    <!-- 引入库 -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="loading">正在初始化 AI 模型...</div>
+    <div id="video-container">
+        <video id="input_video"></video>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import GUI from 'three/addons/libs/lil-gui.module.min.js';
+
+        // --- 配置项 ---
+        const CONFIG = {
+            particleCount: 15000,
+            particleSize: 0.12,
+            particleColor: '#00ffff',
+            shape: 'Heart',
+            handInfluence: 0, // 0 = 聚合, 1 = 扩散
+            autoRotate: true
+        };
+
+        // --- 全局变量 ---
+        let scene, camera, renderer, particles, controls;
+        let positions, targetPositions; // 当前位置 vs 目标形状位置
+        let clock = new THREE.Clock();
+        
+        // --- 形状生成器 (数学公式) ---
+        const Shapes = {
+            Heart: (i, count) => {
+                const t = Math.random() * Math.PI * 2;
+                const r = Math.sqrt(Math.random()); // 均匀分布
+                // 心形公式
+                let x = 16 * Math.pow(Math.sin(t), 3);
+                let y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+                let z = (Math.random() - 0.5) * 4; // 厚度
+                
+                // 填充内部
+                x *= r * 0.2; y *= r * 0.2; z *= r;
+                return [x, y, z];
+            },
+            Sphere: (i, count) => { // 用于土星主体或基础球
+                const phi = Math.acos( -1 + ( 2 * i ) / count );
+                const theta = Math.sqrt( count * Math.PI ) * phi;
+                const r = 3;
+                return [ r * Math.cos(theta) * Math.sin(phi), r * Math.sin(theta) * Math.sin(phi), r * Math.cos(phi) ];
+            },
+            Saturn: (i, count) => {
+                // 70% 粒子在球体，30% 在光环
+                if (i < count * 0.7) {
+                    const res = Shapes.Sphere(i, count * 0.7);
+                    return [res[0]*0.6, res[1]*0.6, res[2]*0.6];
+                } else {
+                    const angle = Math.random() * Math.PI * 2;
+                    const r = 2.5 + Math.random() * 1.5; // 光环半径
+                    return [Math.cos(angle) * r, (Math.random()-0.5)*0.1, Math.sin(angle) * r];
+                }
+            },
+            Cake: (i, count) => {
+                // 简单的两层蛋糕 + 蜡烛
+                const layer1 = count * 0.5;
+                const layer2 = count * 0.3;
+                let r, h, angle;
+                
+                if (i < layer1) { // 底层
+                    r = Math.sqrt(Math.random()) * 2.5;
+                    h = (Math.random() - 0.5) * 1.5 - 0.8;
+                    angle = Math.random() * Math.PI * 2;
+                } else if (i < layer1 + layer2) { // 顶层
+                    r = Math.sqrt(Math.random()) * 1.5;
+                    h = (Math.random() - 0.5) * 1.5 + 0.8;
+                    angle = Math.random() * Math.PI * 2;
+                } else { // 蜡烛/装饰
+                    r = Math.random() * 0.1;
+                    h = 1.6 + Math.random() * 0.8;
+                    angle = Math.random() * Math.PI * 2;
+                    return [0, h, 0]; // 中心蜡烛
+                }
+                return [r * Math.cos(angle), h, r * Math.sin(angle)];
+            },
+            Flower: (i, count) => {
+                // 玫瑰曲线
+                const k = 4; // 花瓣数参数
+                const theta = Math.random() * Math.PI * 2;
+                const rMax = Math.cos(k * theta) + 2; // +2 保证中心充实
+                const r = Math.random() * rMax;
+                const y = (Math.random() - 0.5) * (1 - r/3); // 中心凸起
+                return [r * Math.cos(theta), y, r * Math.sin(theta)];
+            },
+            Buddha: (i, count) => {
+                // 抽象打坐形态 (堆叠球体)
+                // 头部(15%), 身体(40%), 腿盘坐(45%)
+                let p = [0,0,0];
+                if (i < count * 0.15) { // 头
+                    const u = Math.random(); const v = Math.random();
+                    const theta = 2 * Math.PI * u; const phi = Math.acos(2 * v - 1);
+                    const r = 0.8;
+                    p = [r * Math.sin(phi) * Math.cos(theta), 2.5 + r * Math.sin(phi) * Math.sin(theta), r * Math.cos(phi)];
+                } else if (i < count * 0.55) { // 躯干
+                    const r = 1.0 + (Math.random()-0.5)*0.5;
+                    const h = (Math.random()) * 2.5;
+                    const ang = Math.random() * Math.PI * 2;
+                    p = [r * Math.cos(ang) * 0.8, h, r * Math.sin(ang) * 0.6];
+                } else { // 盘腿基座
+                    const angle = Math.random() * Math.PI * 2;
+                    const rad = 1.5 + Math.random() * 1.5;
+                    const h = (Math.random()) * 1.0;
+                    p = [rad * Math.cos(angle), h - 0.5, rad * Math.sin(angle) * 0.8];
+                }
+                return p;
+            },
+            Fireworks: (i, count) => {
+                // 初始形态是一个压缩的点，通过“扩散”交互来变成烟花
+                // 这里我们定义“目标”为爆炸后的球体状态
+                const u = Math.random();
+                const v = Math.random();
+                const theta = 2 * Math.PI * u;
+                const phi = Math.acos(2 * v - 1);
+                const r = 0.2 + Math.random() * 4; // 随机半径造成爆炸感
+                return [r * Math.sin(phi) * Math.cos(theta), r * Math.sin(phi) * Math.sin(theta), r * Math.cos(phi)];
+            }
+        };
+
+        // --- 初始化 Three.js ---
+        function init() {
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x050505, 0.05);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.z = 8;
+            camera.position.y = 2;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            document.body.appendChild(renderer.domElement);
+
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+
+            // 创建粒子材质 (使用生成纹理)
+            const sprite = getTexture();
+            const material = new THREE.PointsMaterial({
+                size: CONFIG.particleSize,
+                map: sprite,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                transparent: true,
+                vertexColors: false,
+                color: new THREE.Color(CONFIG.particleColor)
+            });
+
+            // 初始化粒子几何体
+            const geometry = new THREE.BufferGeometry();
+            positions = new Float32Array(CONFIG.particleCount * 3);
+            targetPositions = new Float32Array(CONFIG.particleCount * 3);
+
+            // 初始形状
+            updateTargetShape(CONFIG.shape);
+            
+            // 初始化位置（先都在原点附近）
+            for(let i=0; i<CONFIG.particleCount * 3; i++) {
+                positions[i] = (Math.random() - 0.5) * 10; 
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+
+            // 灯光
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+            scene.add(ambientLight);
+
+            // UI
+            initGUI(material);
+
+            // 事件监听
+            window.addEventListener('resize', onWindowResize);
+            
+            animate();
+        }
+
+        // 生成圆形辉光纹理
+        function getTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 32; canvas.height = 32;
+            const ctx = canvas.getContext('2d');
+            const grad = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
+            grad.addColorStop(0, 'rgba(255,255,255,1)');
+            grad.addColorStop(0.2, 'rgba(255,255,255,0.8)');
+            grad.addColorStop(0.5, 'rgba(255,255,255,0.2)');
+            grad.addColorStop(1, 'rgba(255,255,255,0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, 32, 32);
+            const texture = new THREE.Texture(canvas);
+            texture.needsUpdate = true;
+            return texture;
+        }
+
+        // 更新目标形状数据
+        function updateTargetShape(shapeName) {
+            const generator = Shapes[shapeName] || Shapes.Heart;
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                const [x, y, z] = generator(i, CONFIG.particleCount);
+                targetPositions[i * 3] = x;
+                targetPositions[i * 3 + 1] = y;
+                targetPositions[i * 3 + 2] = z;
+            }
+        }
+
+        // --- UI 设置 ---
+        function initGUI(material) {
+            const gui = new GUI({ title: '控制面板' });
+            
+            gui.add(CONFIG, 'shape', Object.keys(Shapes)).name('模型选择').onChange(val => {
+                updateTargetShape(val);
+            });
+            
+            gui.addColor(CONFIG, 'particleColor').name('粒子颜色').onChange(val => {
+                material.color.set(val);
+            });
+            
+            gui.add(CONFIG, 'particleSize', 0.01, 0.5).name('粒子大小').onChange(val => {
+                material.size = val;
+            });
+
+            gui.add(CONFIG, 'autoRotate').name('自动旋转');
+
+            const fsObj = { toggle: () => {
+                if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+                else document.exitFullscreen();
+            }};
+            gui.add(fsObj, 'toggle').name('全屏模式');
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // --- 动画循环 ---
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            const time = clock.getElapsedTime();
+
+            // 1. 自动旋转
+            if (CONFIG.autoRotate) {
+                particles.rotation.y += 0.002;
+            }
+
+            // 2. 粒子物理更新
+            const posAttr = particles.geometry.attributes.position;
+            const currentPos = posAttr.array;
+            
+            // 扩散系数：手势值越大，扩散越厉害
+            // 0 = 紧凑 (目标形状), 1 = 炸开
+            const influence = CONFIG.handInfluence; 
+            const speed = 0.1; // 聚合速度
+
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                const idx = i * 3;
+                
+                // 目标基础位置
+                let tx = targetPositions[idx];
+                let ty = targetPositions[idx + 1];
+                let tz = targetPositions[idx + 2];
+
+                // 加入手势影响：如果张开手(influence大)，加上随机噪点模拟扩散
+                if (influence > 0.1) {
+                    const noise = influence * 5.0; // 扩散强度
+                    // 简单的布朗运动偏移
+                    tx += (Math.sin(time + i) * noise);
+                    ty += (Math.cos(time + i * 0.9) * noise);
+                    tz += (Math.sin(time + i * 1.1) * noise);
+                }
+
+                // Lerp 插值平滑移动
+                currentPos[idx] += (tx - currentPos[idx]) * speed;
+                currentPos[idx+1] += (ty - currentPos[idx+1]) * speed;
+                currentPos[idx+2] += (tz - currentPos[idx+2]) * speed;
+            }
+
+            posAttr.needsUpdate = true;
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        // --- MediaPipe Hands 集成 ---
+        const videoElement = document.getElementById('input_video');
+        
+        function onResults(results) {
+            document.getElementById('loading').style.display = 'none';
+            
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                // 取第一只手
+                const landmarks = results.multiHandLandmarks[0];
+                
+                // 计算拇指指尖(4)和食指指尖(8)的距离，或者计算手掌张开程度
+                // 这里使用手掌中心到所有指尖的平均距离来判断“张开”还是“握紧”
+                
+                // 手腕(0)
+                const wrist = landmarks[0];
+                const tips = [4, 8, 12, 16, 20]; // 五指指尖索引
+                let avgDist = 0;
+                
+                tips.forEach(idx => {
+                    const tip = landmarks[idx];
+                    const d = Math.sqrt(Math.pow(tip.x - wrist.x, 2) + Math.pow(tip.y - wrist.y, 2));
+                    avgDist += d;
+                });
+                avgDist /= 5;
+
+                // 经验值：握拳时 avgDist 约 0.1-0.2，张开手时约 0.4-0.6
+                // 映射到 0 (合) ~ 1 (张)
+                const minOpen = 0.15;
+                const maxOpen = 0.45;
+                let openFactor = (avgDist - minOpen) / (maxOpen - minOpen);
+                openFactor = Math.max(0, Math.min(1, openFactor));
+
+                // 平滑处理数值，防止抖动
+                CONFIG.handInfluence = THREE.MathUtils.lerp(CONFIG.handInfluence, openFactor, 0.1);
+
+            } else {
+                // 没有手检测到时，逐渐恢复原状
+                CONFIG.handInfluence = THREE.MathUtils.lerp(CONFIG.handInfluence, 0, 0.05);
+            }
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onResults);
+
+        // 启动摄像头
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 320,
+            height: 240
+        });
+        
+        // 启动程序
+        init();
+        cameraUtils.start();
+
+    </script>
+</body>
+</html>
